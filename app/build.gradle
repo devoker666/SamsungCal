@@ -1,0 +1,35 @@
+plugins { id 'com.android.application' }
+
+// The signing key is NOT in the repo. CI restores it from the KEYSTORE_B64 secret and the
+// password from KEYSTORE_PASSWORD. Without them (forks, local builds) the normal debug key is used.
+def ksFile = file('cal.keystore')
+def ksPass = System.getenv('KEYSTORE_PASSWORD') ?: ''
+
+android {
+    namespace 'com.mert.samsungcal'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.mert.samsungcal'
+        minSdk 26
+        targetSdk 35
+        versionCode 4
+        versionName '0.4'
+    }
+    signingConfigs {
+        fixed {
+            storeFile ksFile
+            storePassword ksPass
+            keyAlias 'cal'
+            keyPassword ksPass
+        }
+    }
+    buildTypes {
+        debug {
+            if (ksFile.exists() && ksPass) signingConfig signingConfigs.fixed
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

@@ -1,0 +1,1004 @@
+package com.mert.samsungcal;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+
+    // ---- setting definitions ------------------------------------------------------------
+
+    static final String WB2 = "WB2PointControl";
+    static final String[] WB2_KEYS = {"R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset"};
+    static final String[] INTERVALS = new String[20];
+    static {
+        for (int i = 0; i < 20; i++) INTERVALS[i] = ((i + 1) * 5) + "%";
+    }
+    static final String[] CMS_COLORS = {"Red", "Green", "Blue", "Yellow", "Cyan", "Magenta"};
+
+    /** One TV control. options == null means numeric. */
+    static class Setting {
+        final String key, label, method, param;
+        String[] options;            // not final: gamma mode options depend on the content (SDR/HDR10/HLG)
+        View row;
+        Object value;                // last value read from the TV
+        TextView valueView;          // numeric rows
+        Spinner spinner;             // enum rows
+        boolean available = true;
+
+        Setting(String key, String label, String method, String param, String[] options) {
+            this.key = key; this.label = label; this.method = method; this.param = param; this.options = options;
+        }
+    }
+
+    final Map<String, Setting> settings = new LinkedHashMap<>();
+    final List<String[]> sections = new ArrayList<>();   // {title, key1, key2, ...}
+
+    void def(String key, String label, String method, String param, String... options) {
+        settings.put(key, new Setting(key, label, method, param, options.length == 0 ? null : options));
+    }
+
+    void defineSettings() {
+        def("backlight", "Backlight (Brightness)", "backlightControl", "backlight");
+        def("contrast", "Contrast", "contrastControl", "contrast");
+        def("brightness", "Brightness (Shadow Detail)", "brightnessControl", "brightness");
+        def("color", "Colour", "colorControl", "color");
+        def("tint", "Tint (G/R)", "tintControl", "tint");
+        def("sharpness", "Sharpness", "sharpnessControl", "sharpness");
+        def("colortone", "Colour Tone", "colorToneControl", "colorTone", "Cool", "Standard", "Warm1", "Warm2");
+        def("localdimming", "Local Dimming", "localDimmingControl", "localDimming", "Off", "Low", "Standard", "High");
+        def("contrastenh", "Contrast Enhancer", "contrastEnhancerControl", "contrastEnhancer", "Off", "Low", "High");
+        sections.add(new String[]{"Picture", "backlight", "contrast", "brightness", "color", "tint", "sharpness",
+                "colortone", "localdimming", "contrastenh"});
+
+        def("gammamode", "Gamma", "gammaModeControl", "gammaMode", "2.2", "BT.1886");
+        def("gamma1886", "BT.1886 adjust", "gamma.BT1886Control", "gamma.BT1886");
+        def("gamma2084", "ST.2084 adjust", "gamma.ST2084Control", "gamma.ST2084");
+        def("gammahlg", "HLG adjust", "gamma.HLGControl", "gamma.HLG");
+        sections.add(new String[]{"Gamma", "gammamode", "gamma1886", "gamma2084", "gammahlg"});
+
+        for (String k : WB2_KEYS) def("wb2." + k, k, WB2, k);
+        String[] wb2s = new String[7];
+        wb2s[0] = "White Balance – 2 point";
+        for (int i = 0; i < 6; i++) wb2s[i + 1] = "wb2." + WB2_KEYS[i];
+        sections.add(wb2s);
+
+        def("wb20mode", "20 point mode", "WB20PointModeControl", "WB20PointMode", "Off", "On");
+        def("wb20interval", "Interval", "WB20P.IntervalControl", "WB20P.Interval", INTERVALS);
+        def("wb20red", "Red", "WB20P.RedControl", "WB20P.Red");
+        def("wb20green", "Green", "WB20P.GreenControl", "WB20P.Green");
+        def("wb20blue", "Blue", "WB20P.BlueControl", "WB20P.Blue");
+
+        def("colorspace", "Colour Space", "colorSpaceControl", "colorSpace", "Auto", "Native", "Custom");
+        def("cmscolor", "Colour", "colorSpace.ColorControl", "colorSpace.Color", CMS_COLORS);
+        def("cmsred", "Red", "colorSpace.RedControl", "colorSpace.Red");
+        def("cmsgreen", "Green", "colorSpace.GreenControl", "colorSpace.Green");
+        def("cmsblue", "Blue", "colorSpace.BlueControl", "colorSpace.Blue");
+
+        def("rgbonly", "RGB Only Mode", "RGBOnlyModeControl", "RGBOnlyMode", "Off", "Red", "Green", "Blue");
+        sections.add(new String[]{"Tools", "rgbonly"});
+    }
+
+    /** Changing these alters what the other controls mean, so re-read everything afterwards. */
+    static final List<String> REREAD_ALL = Arrays.asList("gammamode", "wb20mode", "colorspace");
+
+    // ---- state / plumbing ---------------------------------------------------------------
+
+    final ExecutorService exec = Executors.newSingleThreadExecutor();   // TV dislikes parallel connections
+    TvClient tv;
+    SharedPreferences prefs;
+    TextView status, pictureModeView;
+    EditText hostEdit, portEdit;
+    boolean updatingUi = false;
+
+    static final int BG = Color.rgb(12, 12, 12), FG = Color.rgb(200, 200, 200), DIM = Color.rgb(120, 120, 120),
+            ACCENT = Color.rgb(0, 99, 163), ERR = Color.rgb(220, 80, 80);
+
+    void bg(Runnable r) { exec.execute(r); }
+    void ui(Runnable r) { runOnUiThread(r); }
+
+    void setStatus(String s, boolean error) {
+        ui(() -> { status.setText(s); status.setTextColor(error ? ERR : FG); });
+    }
+
+    // ---- tap coalescing -------------------------------------------------------------------
+    // The first tap is sent at once. Taps that arrive while it is in flight only move the target;
+    // when the write finishes the app waits 150 ms for more taps, then sends the final value once.
+
+    static final int PENDING = Color.rgb(255, 205, 0);
+    static final int SETTLE_MS = 150;
+    final Handler main = new Handler(Looper.getMainLooper());
+    final Map<String, Slot> slots = new java.util.concurrent.ConcurrentHashMap<>();
+
+    interface Display { void show(Integer value, boolean pending); }
+    interface Sender { Result send(int value) throws Exception; }   // runs on the worker thread
+
+    static class Result {
+        Integer value;   // what the TV now reports
+        String error;    // null when accepted
+        long ms;
+    }
+
+    static class Slot {
+        volatile Integer desired;   // latest value the user asked for, null when settled
+        Integer sent;
+        boolean inFlight, scheduled;
+        int writes;
+        Display display;
+        Sender sender;
+        String name;
+    }
+
+    /** Current target for a control: the pending value if a burst is under way, else the TV's value. */
+    Integer target(String id, Integer confirmed) {
+        Slot sl = slots.get(id);
+        return sl != null && sl.desired != null ? sl.desired : confirmed;
+    }
+
+    void request(String id, String name, int value, Display d, Sender sender) {
+        Slot sl = slots.get(id);
+        if (sl == null) { sl = new Slot(); slots.put(id, sl); }
+        sl.desired = value;
+        sl.display = d;
+        sl.sender = sender;
+        sl.name = name;
+        d.show(value, true);
+        if (!sl.inFlight && !sl.scheduled) dispatch(sl);
+    }
+
+    void dispatch(Slot sl) {
+        final int v = sl.desired;
+        sl.inFlight = true;
+        sl.sent = v;
+        sl.writes++;
+        final Sender sender = sl.sender;
+        bg(() -> {
+            Result r;
+            long t0 = System.currentTimeMillis();
+            try {
+                r = sender.send(v);
+            } catch (Exception e) {
+                r = new Result();
+                r.error = e.getMessage();
+            }
+            r.ms = System.currentTimeMillis() - t0;
+            final Result fr = r;
+            ui(() -> completed(sl, fr));
+        });
+    }
+
+    void completed(Slot sl, Result r) {
+        sl.inFlight = false;
+        if (sl.desired != null && !sl.desired.equals(sl.sent)) {
+            // More taps arrived meanwhile: let the burst settle, then send the final value once.
+            sl.scheduled = true;
+            main.postDelayed(() -> { sl.scheduled = false; if (!sl.inFlight && sl.desired != null) dispatch(sl); }, SETTLE_MS);
+            return;
+        }
+        int writes = sl.writes;
+        sl.writes = 0;
+        sl.desired = null;
+        sl.display.show(r.value, false);
+        String taps = writes > 1 ? " (" + writes + " writes)" : "";
+        if (r.error != null) setStatus(sl.name + " → " + sl.sent + " ✗ " + r.error, true);
+        else setStatus(sl.name + " → " + r.value + " ✓ " + r.ms + " ms" + taps, false);
+    }
+
+    /** Reads the echoed value from a write response, or null when the TV did not echo it. */
+    static Integer echoed(JSONObject resp, String param) {
+        JSONObject res = resp.optJSONObject("result");
+        Object v = res == null ? null : res.opt(param);
+        return v instanceof Number ? ((Number) v).intValue() : null;
+    }
+
+    int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    // ---- UI -----------------------------------------------------------------------------
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        prefs = getSharedPreferences("cal", MODE_PRIVATE);
+        defineSettings();
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        root.setPadding(dp(12), dp(28), dp(12), dp(12));
+
+        // connection row
+        LinearLayout conn = row();
+        hostEdit = edit(prefs.getString("host", "192.168.0.111"), InputType.TYPE_CLASS_TEXT);
+        portEdit = edit(String.valueOf(prefs.getInt("port", 1516)), InputType.TYPE_CLASS_NUMBER);
+        conn.addView(hostEdit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 3));
+        conn.addView(portEdit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        conn.addView(button("Pair", v -> pair()));
+        conn.addView(button("Read", v -> {
+            if (currentTab == 1) loadGrid(wb20Grid);
+            else if (currentTab == 2) loadGrid(cmsGrid);
+            else readAll();
+        }));
+        root.addView(conn);
+
+        LinearLayout tools = row();
+        tools.addView(button("Backup", v -> backup()), weight());
+        tools.addView(button("Restore", v -> chooseRestore()), weight());
+        root.addView(tools);
+
+        pictureModeView = text("Picture mode: –", 14, FG);
+        root.addView(pictureModeView);
+        status = text("Not connected", 13, DIM);
+        status.setPadding(0, dp(4), 0, dp(6));
+        root.addView(status);
+
+        // tabs
+        LinearLayout tabs = row();
+        tabButtons = new Button[3];
+        String[] tabNames = {"Main", "20-point", "CMS"};
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            tabButtons[i] = button(tabNames[i], v -> showTab(idx));
+            tabs.addView(tabButtons[i], weight());
+        }
+        root.addView(tabs);
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (String[] sec : sections) {
+            TextView h = text(sec[0], 15, ACCENT);
+            h.setTypeface(Typeface.DEFAULT_BOLD);
+            h.setPadding(0, dp(14), 0, dp(4));
+            list.addView(h);
+            for (int i = 1; i < sec.length; i++) list.addView(settingRow(settings.get(sec[i])));
+        }
+
+        wb20Grid = new Grid("White Balance – 20 point", "wb20mode", "wb20interval", INTERVALS,
+                new String[]{"wb20red", "wb20green", "wb20blue"});
+        cmsGrid = new Grid("Colour Space (CMS) – set Colour Space to Custom", "colorspace", "cmscolor", CMS_COLORS,
+                new String[]{"cmsred", "cmsgreen", "cmsblue"});
+
+        pages = new ScrollView[3];
+        View[] contents = {list, buildGridPage(wb20Grid), buildGridPage(cmsGrid)};
+        LinearLayout pageHost = new LinearLayout(this);
+        pageHost.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < 3; i++) {
+            pages[i] = new ScrollView(this);
+            pages[i].addView(contents[i]);
+            pageHost.addView(pages[i], new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        root.addView(pageHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        setContentView(root);
+        showTab(0);
+        updateGammaUi();   // hide gamma sliders until the TV says which gamma is active
+
+        String token = prefs.getString("token", null);
+        tv = new TvClient(host(), port(), token);
+        if (token != null) readAll();
+    }
+
+    View settingRow(Setting s) {
+        LinearLayout r = row();
+        r.setPadding(0, dp(2), 0, dp(2));
+        TextView label = text(s.label, 15, FG);
+        r.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        if (s.options != null) {
+            Spinner sp = new Spinner(this, Spinner.MODE_DIALOG);
+            sp.setAdapter(adapter(s.options));
+            sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                    if (updatingUi) return;
+                    String chosen = s.options[pos];
+                    if (s.value == null || chosen.equals(String.valueOf(s.value))) return;
+                    write(s, chosen);
+                }
+                @Override public void onNothingSelected(AdapterView<?> p) {}
+            });
+            s.spinner = sp;
+            r.addView(sp, new LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT));
+        } else {
+            Button minus = button("−", v -> step(s, -1));
+            minus.setOnLongClickListener(v -> { step(s, -5); return true; });
+            Button plus = button("+", v -> step(s, +1));
+            plus.setOnLongClickListener(v -> { step(s, +5); return true; });
+            TextView val = text("–", 18, Color.WHITE);
+            val.setGravity(Gravity.CENTER);
+            val.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            val.setOnClickListener(v -> enterValue(s));
+            s.valueView = val;
+            r.addView(minus, new LinearLayout.LayoutParams(dp(56), dp(48)));
+            r.addView(val, new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
+            r.addView(plus, new LinearLayout.LayoutParams(dp(56), dp(48)));
+        }
+        s.row = r;
+        return r;
+    }
+
+    void showNumeric(Setting s, Integer v, boolean pending) {
+        if (s.valueView == null) return;
+        s.valueView.setText(v == null ? "–" : String.valueOf(v));
+        s.valueView.setTextColor(pending ? PENDING : (s.available ? Color.WHITE : DIM));
+    }
+
+    ArrayAdapter<String> adapter(String[] options) {
+        ArrayAdapter<String> ad = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, options) {
+            @Override public View getView(int p, View cv, ViewGroup parent) {
+                TextView t = (TextView) super.getView(p, cv, parent);
+                t.setTextColor(FG);
+                t.setTextSize(15);
+                return t;
+            }
+        };
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        return ad;
+    }
+
+    /**
+     * Gamma follows the content, like the TV menu:
+     *   SDR   -> modes 2.2 / BT.1886, slider only for BT.1886
+     *   HDR10 -> ST.2084 with its slider;  HLG -> HLG with its slider.
+     * The TV's internal name for 2.2 is learned the first time it is read.
+     */
+    void updateGammaUi() {
+        Setting mode = settings.get("gammamode");
+        String v = mode.value == null ? null : String.valueOf(mode.value);
+        String[] opts;
+        String slider;
+        if ("ST.2084".equals(v)) { opts = new String[]{"ST.2084"}; slider = "gamma2084"; }
+        else if ("HLG".equals(v)) { opts = new String[]{"HLG"}; slider = "gammahlg"; }
+        else {
+            if (v != null && !v.equals("BT.1886")) prefs.edit().putString("gamma22", v).apply();
+            opts = new String[]{prefs.getString("gamma22", "2.2"), "BT.1886"};
+            slider = "BT.1886".equals(v) ? "gamma1886" : null;
+        }
+        if (!Arrays.equals(opts, mode.options)) {
+            mode.options = opts;
+            mode.spinner.setAdapter(adapter(opts));
+        }
+        int idx = v == null ? -1 : Arrays.asList(opts).indexOf(v);
+        if (idx >= 0) mode.spinner.setSelection(idx, false);
+        for (String k : new String[]{"gamma1886", "gamma2084", "gammahlg"}) {
+            Setting g = settings.get(k);
+            if (g.row != null) g.row.setVisibility(k.equals(slider) ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    void showValue(Setting s) {
+        ui(() -> {
+            updatingUi = true;
+            if (s.spinner != null) {
+                int idx = s.value == null ? -1 : Arrays.asList(s.options).indexOf(String.valueOf(s.value));
+                if (idx >= 0) s.spinner.setSelection(idx, false);
+                s.spinner.setEnabled(s.available);
+                s.spinner.setAlpha(s.available ? 1f : 0.35f);
+            } else if (s.valueView != null) {
+                s.valueView.setText(s.value == null ? "–" : String.valueOf(s.value));
+                s.valueView.setTextColor(s.available ? Color.WHITE : DIM);
+            }
+            if (s.key.equals("gammamode")) updateGammaUi();
+            updatingUi = false;
+        });
+    }
+
+    // ---- actions --------------------------------------------------------------------------
+
+    String host() { return hostEdit.getText().toString().trim(); }
+
+    int port() {
+        try { return Integer.parseInt(portEdit.getText().toString().trim()); } catch (Exception e) { return 1516; }
+    }
+
+    void ensureClient() {
+        if (!tv.host.equals(host()) || tv.port != port()) tv = new TvClient(host(), port(), prefs.getString("token", null));
+        prefs.edit().putString("host", host()).putInt("port", port()).apply();
+    }
+
+    void pair() {
+        ensureClient();
+        setStatus("Pairing… accept the prompt on the TV", false);
+        bg(() -> {
+            try {
+                String t = tv.pair();
+                if (t == null) { setStatus("No token returned – accept the prompt and try again", true); return; }
+                prefs.edit().putString("token", t).apply();
+                setStatus("Paired", false);
+                readAllNow();
+            } catch (Exception e) {
+                setStatus("Pair failed: " + e.getMessage(), true);
+            }
+        });
+    }
+
+    void readAll() {
+        ensureClient();
+        bg(this::readAllNow);
+    }
+
+    /** Runs on the worker thread. */
+    void readAllNow() {
+        long t0 = System.currentTimeMillis();
+        try {
+            JSONObject pm = tv.call("pictureModeControl", null);
+            JSONObject pmr = pm.optJSONObject("result");
+            String mode = pmr != null ? pmr.optString("pictureMode", "?") : TvClient.errorOf(pm);
+            ui(() -> pictureModeView.setText("Picture mode: " + mode));
+
+            readWb2();
+            // One call returns contrast, brightness, sharpness, colour and tint.
+            JSONObject vs = tv.call("getVideoStates", null).optJSONObject("result");
+            for (Setting s : settings.values()) {
+                if (WB2.equals(s.method)) continue;
+                if (vs != null && vs.has(s.param) && s.options == null) {
+                    s.value = vs.get(s.param);
+                    s.available = true;
+                    showValue(s);
+                } else if (s.valueView != null || s.spinner != null) {
+                    readOne(s);   // controls without a widget (grid selectors) are read by their grid
+                }
+            }
+            setStatus("Read all in " + (System.currentTimeMillis() - t0) + " ms", false);
+        } catch (Exception e) {
+            setStatus("Read failed: " + e.getMessage(), true);
+        }
+    }
+
+    void readOne(Setting s) throws Exception {
+        if (s == null) return;
+        JSONObject r = tv.call(s.method, null);
+        JSONObject res = r.optJSONObject("result");
+        if (res != null && res.has(s.param)) {
+            s.value = res.get(s.param);
+            s.available = true;
+        } else {
+            s.available = false;
+        }
+        showValue(s);
+    }
+
+    void readWb2() throws Exception {
+        JSONObject r = tv.call(WB2, null);
+        JSONObject res = r.optJSONObject("result");
+        for (String k : WB2_KEYS) {
+            Setting s = settings.get("wb2." + k);
+            if (res != null && res.has(k)) { s.value = res.get(k); s.available = true; }
+            else s.available = false;
+            showValue(s);
+        }
+    }
+
+    void step(Setting s, int delta) {
+        Integer base = target("s:" + s.key, s.value instanceof Number ? ((Number) s.value).intValue() : null);
+        if (base == null) { setStatus(s.label + ": no value read yet", true); return; }
+        requestSetting(s, base + delta);
+    }
+
+    void enterValue(Setting s) {
+        EditText e = edit(s.value == null ? "" : String.valueOf(s.value),
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        new AlertDialog.Builder(this)
+                .setTitle(s.label)
+                .setView(e)
+                .setPositiveButton("Set", (d, w) -> {
+                    try { requestSetting(s, Integer.parseInt(e.getText().toString().trim())); }
+                    catch (NumberFormatException ex) { setStatus("Not a number", true); }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Numeric controls go through the coalescer. */
+    void requestSetting(Setting s, int value) {
+        request("s:" + s.key, s.label, value, (v, pending) -> showNumeric(s, v, pending), v -> sendSetting(s, v));
+    }
+
+    /** Worker thread: one write; the TV's echo replaces a separate read-back. */
+    Result sendSetting(Setting s, int value) throws Exception {
+        JSONObject p = new JSONObject();
+        if (WB2.equals(s.method)) {
+            // 2-point WB is written as all six values together; use pending targets for the others.
+            for (String k : WB2_KEYS) {
+                Setting o = settings.get("wb2." + k);
+                Integer cur = o.value instanceof Number ? ((Number) o.value).intValue() : null;
+                Integer t = o == s ? Integer.valueOf(value) : target("s:" + o.key, cur);
+                if (t != null) p.put(k, t);
+            }
+        } else {
+            p.put(s.param, value);
+        }
+        JSONObject resp = tv.call(s.method, p);
+        Result r = new Result();
+        r.error = TvClient.errorOf(resp);
+        Integer echo = echoed(resp, s.param);
+        if (echo != null && r.error == null) {
+            s.value = echo;
+            if (WB2.equals(s.method)) {           // the echo may carry all six
+                for (String k : WB2_KEYS) {
+                    Integer e = echoed(resp, k);
+                    Setting o = settings.get("wb2." + k);
+                    if (e != null && o != s && target("s:" + o.key, null) == null) { o.value = e; showValue(o); }
+                }
+            }
+        } else {
+            readOne(s.method.equals(WB2) ? null : s);
+            if (WB2.equals(s.method)) readWb2();
+        }
+        r.value = s.value instanceof Number ? ((Number) s.value).intValue() : null;
+        return r;
+    }
+
+    /** Option (spinner) controls: written straight away. */
+    void write(Setting s, Object value) {
+        bg(() -> {
+            long t0 = System.currentTimeMillis();
+            try {
+                JSONObject resp = tv.call(s.method, new JSONObject().put(s.param, value));
+                String err = TvClient.errorOf(resp);
+                long ms = System.currentTimeMillis() - t0;
+                JSONObject res = resp.optJSONObject("result");
+                if (err == null && res != null && res.has(s.param)) { s.value = res.get(s.param); showValue(s); }
+                else readOne(s);
+                if (s.key.equals("wb20mode")) loadGridNow(wb20Grid, 0);
+                else if (s.key.equals("colorspace")) loadGridNow(cmsGrid, 0);
+                else if (REREAD_ALL.contains(s.key)) readAllNow();
+                if (err != null) setStatus(s.label + " → " + value + " ✗ " + err, true);
+                else setStatus(s.label + " → " + s.value + " ✓ " + ms + " ms", false);
+            } catch (Exception e) {
+                setStatus(s.label + " failed: " + e.getMessage(), true);
+            }
+        });
+    }
+
+    // ---- tabs + grids (all 20-point steps / all CMS colours on one page) ---------------------
+
+    Button[] tabButtons;
+    ScrollView[] pages;
+    int currentTab = 0;
+    Grid wb20Grid, cmsGrid;
+
+    void showTab(int idx) {
+        currentTab = idx;
+        for (int i = 0; i < 3; i++) {
+            pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+            tabButtons[i].setTextColor(i == idx ? ACCENT : DIM);
+        }
+        if (idx == 1 && !wb20Grid.loaded) loadGrid(wb20Grid);
+        if (idx == 2 && !cmsGrid.loaded) loadGrid(cmsGrid);
+    }
+
+    /** A selector (20-point interval or CMS colour) whose every option has its own R/G/B values. */
+    class Grid {
+        final String title, modeKey;
+        final Setting selector;
+        final String[] options;
+        final Setting[] rgb = new Setting[3];
+        final Integer[][] vals;
+        final TextView[][] cells;
+        final TextView[] rowLabels;
+        boolean loaded = false;
+        int lastRow = -1;
+        String selected;          // row the TV has selected (worker thread only); null = unknown
+        View[] rowViews;
+
+        Grid(String title, String modeKey, String selectorKey, String[] options, String[] rgbKeys) {
+            this.title = title;
+            this.modeKey = modeKey;
+            this.selector = settings.get(selectorKey);
+            this.options = options;
+            for (int c = 0; c < 3; c++) rgb[c] = settings.get(rgbKeys[c]);
+            vals = new Integer[options.length][3];
+            cells = new TextView[options.length][3];
+            rowLabels = new TextView[options.length];
+            rowViews = new View[options.length];
+        }
+    }
+
+    View buildGridPage(Grid g) {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+
+        TextView h = text(g.title, 15, ACCENT);
+        h.setTypeface(Typeface.DEFAULT_BOLD);
+        h.setPadding(0, dp(10), 0, dp(4));
+        page.addView(h);
+        page.addView(settingRow(settings.get(g.modeKey)));
+
+        LinearLayout head = row();
+        head.addView(text("", 13, DIM), new LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT));
+        String[] cols = {"Red", "Green", "Blue"};
+        int[] colColors = {Color.rgb(230, 90, 90), Color.rgb(90, 200, 110), Color.rgb(100, 150, 240)};
+        for (int c = 0; c < 3; c++) {
+            TextView t = text(cols[c], 13, colColors[c]);
+            t.setGravity(Gravity.CENTER);
+            head.addView(t, weight());
+        }
+        page.addView(head);
+
+        for (int i = 0; i < g.options.length; i++) {
+            final int ri = i;
+            LinearLayout r = row();
+            r.setPadding(0, dp(1), 0, dp(1));
+            TextView label = text(g.options[i], 14, FG);
+            label.setTypeface(Typeface.MONOSPACE);
+            g.rowLabels[i] = label;
+            r.addView(label, new LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT));
+            for (int c = 0; c < 3; c++) {
+                final int ci = c;
+                LinearLayout cell = row();
+                cell.setGravity(Gravity.CENTER);
+                Button minus = smallButton("−", v -> gridStep(g, ri, ci, -1));
+                minus.setOnLongClickListener(v -> { gridStep(g, ri, ci, -5); return true; });
+                Button plus = smallButton("+", v -> gridStep(g, ri, ci, +1));
+                plus.setOnLongClickListener(v -> { gridStep(g, ri, ci, +5); return true; });
+                TextView val = text("–", 16, DIM);
+                val.setGravity(Gravity.CENTER);
+                val.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                val.setOnClickListener(v -> gridEnter(g, ri, ci));
+                g.cells[i][c] = val;
+                cell.addView(minus, new LinearLayout.LayoutParams(dp(30), dp(40)));
+                cell.addView(val, new LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT));
+                cell.addView(plus, new LinearLayout.LayoutParams(dp(30), dp(40)));
+                r.addView(cell, weight());
+            }
+            g.rowViews[i] = r;
+            page.addView(r);
+        }
+
+        TextView hint = text("Tap −/+ to step 1, long-press for 5, tap a number to type it. "
+                + "Read reloads every row.", 12, DIM);
+        hint.setPadding(0, dp(8), 0, dp(8));
+        page.addView(hint);
+        return page;
+    }
+
+    Button smallButton(String label, View.OnClickListener l) {
+        Button b = button(label, l);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(0, 0, 0, 0);
+        return b;
+    }
+
+    void showCell(Grid g, int i, int c) {
+        ui(() -> showCell(g, i, c, g.vals[i][c], false));
+    }
+
+    void showCell(Grid g, int i, int c, Integer v, boolean pending) {
+        g.cells[i][c].setText(v == null ? "–" : String.valueOf(v));
+        g.cells[i][c].setTextColor(pending ? PENDING : (v == null ? DIM : Color.WHITE));
+    }
+
+    void markRow(Grid g, int i) {
+        ui(() -> {
+            for (int k = 0; k < g.rowLabels.length; k++) g.rowLabels[k].setTextColor(k == i ? ACCENT : FG);
+        });
+        g.lastRow = i;
+    }
+
+    void loadGrid(Grid g) {
+        ensureClient();
+        setStatus("Loading " + g.options.length + " rows…", false);
+        // Start from the first row on screen so what you see fills in first.
+        int scrollY = pages[g == wb20Grid ? 1 : 2].getScrollY();
+        int first = 0;
+        for (int i = 0; i < g.rowViews.length; i++) {
+            if (g.rowViews[i].getBottom() > scrollY) { first = i; break; }
+        }
+        final int start = first;
+        bg(() -> loadGridNow(g, start));
+    }
+
+    /** Worker thread: steps the selector through every option and reads R/G/B for each. */
+    void loadGridNow(Grid g, int start) {
+        long t0 = System.currentTimeMillis();
+        try {
+            readOne(settings.get(g.modeKey));
+            JSONObject cur = tv.call(g.selector.method, null).optJSONObject("result");
+            String original = cur != null ? cur.optString(g.selector.param, null) : null;
+            int refused = 0;
+            int n = g.options.length;
+            for (int step = 0; step < n; step++) {
+                int i = (start + step) % n;
+                boolean ok = TvClient.errorOf(tv.call(g.selector.method,
+                        new JSONObject().put(g.selector.param, g.options[i]))) == null;
+                for (int c = 0; c < 3; c++) {
+                    Integer v = null;
+                    if (ok) {
+                        JSONObject r = tv.call(g.rgb[c].method, null).optJSONObject("result");
+                        if (r != null && r.opt(g.rgb[c].param) instanceof Number)
+                            v = ((Number) r.opt(g.rgb[c].param)).intValue();
+                    }
+                    g.vals[i][c] = v;
+                    showCell(g, i, c);
+                }
+                if (!ok) refused++;
+            }
+            int back = original == null ? -1 : Arrays.asList(g.options).indexOf(original);
+            g.selected = null;
+            if (back >= 0 && TvClient.errorOf(tv.call(g.selector.method,
+                    new JSONObject().put(g.selector.param, original))) == null) {
+                g.selected = original;
+                markRow(g, back);
+            }
+            g.loaded = true;
+            long ms = System.currentTimeMillis() - t0;
+            if (refused == g.options.length)
+                setStatus("TV refused row selection – check " + settings.get(g.modeKey).label, true);
+            else
+                setStatus("Loaded " + (g.options.length - refused) + " rows in " + ms + " ms", refused > 0);
+        } catch (Exception e) {
+            setStatus("Load failed: " + e.getMessage(), true);
+        }
+    }
+
+    String cellId(Grid g, int i, int c) { return (g == wb20Grid ? "w:" : "c:") + i + ":" + c; }
+
+    void gridStep(Grid g, int i, int c, int delta) {
+        Integer base = target(cellId(g, i, c), g.vals[i][c]);
+        if (base == null) { setStatus("No value for that cell yet – tap Read", true); return; }
+        gridRequest(g, i, c, base + delta);
+    }
+
+    void gridEnter(Grid g, int i, int c) {
+        Integer v = g.vals[i][c];
+        EditText e = edit(v == null ? "" : String.valueOf(v),
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        new AlertDialog.Builder(this)
+                .setTitle(g.options[i] + " " + g.rgb[c].label)
+                .setView(e)
+                .setPositiveButton("Set", (d, w) -> {
+                    try { gridRequest(g, i, c, Integer.parseInt(e.getText().toString().trim())); }
+                    catch (NumberFormatException ex) { setStatus("Not a number", true); }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    void gridRequest(Grid g, int i, int c, int value) {
+        request(cellId(g, i, c), g.options[i] + " " + g.rgb[c].label, value,
+                (v, pending) -> showCell(g, i, c, v, pending), v -> gridSend(g, i, c, v));
+    }
+
+    /** Worker thread: select the row only if it isn't already selected, write, use the echo. */
+    Result gridSend(Grid g, int i, int c, int value) throws Exception {
+        Result r = new Result();
+        String opt = g.options[i];
+        if (!opt.equals(g.selected)) {
+            g.selected = null;
+            String err = TvClient.errorOf(tv.call(g.selector.method, new JSONObject().put(g.selector.param, opt)));
+            if (err != null) { r.error = "can't select row: " + err; r.value = g.vals[i][c]; return r; }
+            g.selected = opt;
+            markRow(g, i);
+        }
+        Setting ch = g.rgb[c];
+        JSONObject resp = tv.call(ch.method, new JSONObject().put(ch.param, value));
+        r.error = TvClient.errorOf(resp);
+        Integer echo = echoed(resp, ch.param);
+        if (echo == null || r.error != null) {
+            JSONObject rr = tv.call(ch.method, null).optJSONObject("result");
+            echo = rr != null && rr.opt(ch.param) instanceof Number ? ((Number) rr.opt(ch.param)).intValue() : g.vals[i][c];
+        }
+        g.vals[i][c] = echo;
+        r.value = echo;
+        return r;
+    }
+
+    // ---- backup / restore -------------------------------------------------------------------
+    // Saves every readable control, plus every 20-point step and every CMS colour where the TV allows it.
+
+    void backup() {
+        ensureClient();
+        setStatus("Backing up…", false);
+        bg(() -> {
+            try {
+                JSONObject out = new JSONObject();
+                JSONObject pm = tv.call("pictureModeControl", null).optJSONObject("result");
+                if (pm != null) out.put("pictureMode", pm.optString("pictureMode"));
+
+                JSONObject wb2 = tv.call(WB2, null).optJSONObject("result");
+                if (wb2 != null) { wb2.remove("AccessToken"); out.put("wb2", wb2); }
+
+                JSONObject plain = new JSONObject();
+                for (Setting s : settings.values()) {
+                    if (WB2.equals(s.method)) continue;
+                    JSONObject res = tv.call(s.method, null).optJSONObject("result");
+                    if (res != null && res.has(s.param)) plain.put(s.key, res.get(s.param));
+                }
+                out.put("settings", plain);
+
+                out.put("wb20points", sweep("wb20interval", INTERVALS, new String[]{"wb20red", "wb20green", "wb20blue"}));
+                out.put("cmspoints", sweep("cmscolor", CMS_COLORS, new String[]{"cmsred", "cmsgreen", "cmsblue"}));
+
+                String name = "backup_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".json";
+                Files.write(new File(getFilesDir(), name).toPath(), out.toString(2).getBytes(StandardCharsets.UTF_8));
+                readAllNow();
+                setStatus("Saved " + name, false);
+            } catch (Exception e) {
+                setStatus("Backup failed: " + e.getMessage(), true);
+            }
+        });
+    }
+
+    /** Steps a selector (20-point interval or CMS colour) through every option and reads R/G/B at each. */
+    JSONObject sweep(String selectorKey, String[] options, String[] rgbKeys) throws Exception {
+        Setting sel = settings.get(selectorKey);
+        JSONObject res = tv.call(sel.method, null).optJSONObject("result");
+        String original = res != null ? res.optString(sel.param, null) : null;
+        JSONObject points = new JSONObject();
+        for (String opt : options) {
+            if (TvClient.errorOf(tv.call(sel.method, new JSONObject().put(sel.param, opt))) != null) continue;
+            JSONObject rgb = new JSONObject();
+            for (String k : rgbKeys) {
+                Setting s = settings.get(k);
+                JSONObject r = tv.call(s.method, null).optJSONObject("result");
+                if (r != null && r.has(s.param)) rgb.put(k, r.get(s.param));
+            }
+            points.put(opt, rgb);
+        }
+        if (original != null) tv.call(sel.method, new JSONObject().put(sel.param, original));
+        wb20Grid.selected = null;
+        cmsGrid.selected = null;
+        return points;
+    }
+
+    void chooseRestore() {
+        File[] files = getFilesDir().listFiles((d, n) -> n.startsWith("backup_") && n.endsWith(".json"));
+        if (files == null || files.length == 0) { setStatus("No backups yet", true); return; }
+        Arrays.sort(files, (a, b) -> b.getName().compareTo(a.getName()));
+        String[] names = new String[files.length];
+        for (int i = 0; i < files.length; i++) names[i] = files[i].getName();
+        new AlertDialog.Builder(this)
+                .setTitle("Restore which backup?")
+                .setItems(names, (d, i) -> new AlertDialog.Builder(this)
+                        .setTitle("Restore " + names[i] + "?")
+                        .setMessage("This writes the saved values back to the TV in the current picture mode.")
+                        .setPositiveButton("Restore", (d2, w) -> restore(files[i]))
+                        .setNegativeButton("Cancel", null)
+                        .show())
+                .show();
+    }
+
+    void restore(File f) {
+        ensureClient();
+        setStatus("Restoring " + f.getName() + "…", false);
+        bg(() -> {
+            int ok = 0, failed = 0;
+            try {
+                JSONObject in = new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+                JSONObject plain = in.optJSONObject("settings");
+                // Modes first, because they decide which other controls are writable.
+                List<String> order = new ArrayList<>(Arrays.asList("colorspace", "wb20mode", "gammamode"));
+                for (String k : settings.keySet()) if (!order.contains(k)) order.add(k);
+                if (plain != null) {
+                    for (String k : order) {
+                        Setting s = settings.get(k);
+                        if (s == null || WB2.equals(s.method) || !plain.has(k)) continue;
+                        if (TvClient.errorOf(tv.call(s.method, new JSONObject().put(s.param, plain.get(k)))) == null) ok++;
+                        else failed++;
+                    }
+                }
+                JSONObject wb2 = in.optJSONObject("wb2");
+                if (wb2 != null) {
+                    JSONObject p = new JSONObject();
+                    for (String k : WB2_KEYS) if (wb2.has(k)) p.put(k, wb2.get(k));
+                    if (TvClient.errorOf(tv.call(WB2, p)) == null) ok++; else failed++;
+                }
+                int[] counts = {ok, failed};
+                restorePoints(in.optJSONObject("wb20points"), "wb20interval", counts);
+                restorePoints(in.optJSONObject("cmspoints"), "cmscolor", counts);
+                if (plain != null) {   // put the selectors back where they were
+                    for (String k : new String[]{"wb20interval", "cmscolor"}) {
+                        Setting s = settings.get(k);
+                        if (plain.has(k)) tv.call(s.method, new JSONObject().put(s.param, plain.get(k)));
+                    }
+                }
+                readAllNow();
+                wb20Grid.loaded = false;
+                cmsGrid.loaded = false;
+                wb20Grid.selected = null;
+                cmsGrid.selected = null;
+                if (currentTab == 1) loadGridNow(wb20Grid, 0);
+                if (currentTab == 2) loadGridNow(cmsGrid, 0);
+                setStatus("Restore done: " + counts[0] + " ok, " + counts[1] + " refused", counts[1] > 0);
+            } catch (Exception e) {
+                setStatus("Restore failed: " + e.getMessage(), true);
+            }
+        });
+    }
+
+    void restorePoints(JSONObject points, String selectorKey, int[] counts) throws Exception {
+        if (points == null) return;
+        Setting sel = settings.get(selectorKey);
+        for (java.util.Iterator<String> it = points.keys(); it.hasNext(); ) {
+            String opt = it.next();
+            if (TvClient.errorOf(tv.call(sel.method, new JSONObject().put(sel.param, opt))) != null) { counts[1]++; continue; }
+            JSONObject rgb = points.getJSONObject(opt);
+            for (java.util.Iterator<String> k = rgb.keys(); k.hasNext(); ) {
+                Setting s = settings.get(k.next());
+                if (TvClient.errorOf(tv.call(s.method, new JSONObject().put(s.param, rgb.get(s.key)))) == null) counts[0]++;
+                else counts[1]++;
+            }
+        }
+    }
+
+    // ---- small view helpers -----------------------------------------------------------------
+
+    LinearLayout row() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        return l;
+    }
+
+    LinearLayout.LayoutParams weight() {
+        return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+    }
+
+    TextView text(String s, int sp, int color) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        return t;
+    }
+
+    EditText edit(String s, int type) {
+        EditText e = new EditText(this);
+        e.setText(s);
+        e.setInputType(type);
+        e.setTextColor(FG);
+        e.setSingleLine(true);
+        return e;
+    }
+
+    Button button(String label, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    @Override
+    protected void onDestroy() {
+        exec.shutdownNow();
+        super.onDestroy();
+    }
+}
