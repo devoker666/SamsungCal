@@ -67,7 +67,7 @@ Signing: the release key is kept in the repository secrets `KEYSTORE_B64` (base6
 so they can't install over the official app.
 
 The app is plain Java with no dependencies beyond the Android SDK, so you can also build it locally with
-`gradle assembleDebug`.
+`gradle assembleRelease`.
 
 ## Credits
 

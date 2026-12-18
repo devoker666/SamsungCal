@@ -1,9 +1,11 @@
 plugins { id 'com.android.application' }
 
 // The signing key is NOT in the repo. CI restores it from the KEYSTORE_B64 secret and the
-// password from KEYSTORE_PASSWORD. Without them (forks, local builds) the normal debug key is used.
+// password from KEYSTORE_PASSWORD. Without them (forks, local builds) the release APK is signed
+// with the standard debug key, so it installs for testing but never over the official app.
 def ksFile = file('cal.keystore')
 def ksPass = System.getenv('KEYSTORE_PASSWORD') ?: ''
+def haveKey = ksFile.exists() && ksPass
 
 android {
     namespace 'com.mert.samsungcal'
@@ -12,8 +14,8 @@ android {
         applicationId 'com.mert.samsungcal'
         minSdk 26
         targetSdk 35
-        versionCode 4
-        versionName '0.4'
+        versionCode 5
+        versionName '0.5'
     }
     signingConfigs {
         fixed {
@@ -24,9 +26,18 @@ android {
         }
     }
     buildTypes {
-        debug {
-            if (ksFile.exists() && ksPass) signingConfig signingConfigs.fixed
+        // Release build: not debuggable, so app data (including the TV token)
+        // can't be read over USB debugging.
+        release {
+            minifyEnabled false
+            signingConfig haveKey ? signingConfigs.fixed : signingConfigs.debug
         }
+        debug {
+            if (haveKey) signingConfig signingConfigs.fixed
+        }
+    }
+    lint {
+        checkReleaseBuilds false
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
