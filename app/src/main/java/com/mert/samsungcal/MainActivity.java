@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -118,7 +119,7 @@ public class MainActivity extends Activity {
 
     // ---- state / plumbing ---------------------------------------------------------------
 
-    final ExecutorService exec = Executors.newSingleThreadExecutor();   // TV dislikes parallel connections
+    ExecutorService exec = Executors.newSingleThreadExecutor();   // TV dislikes parallel connections
     TvClient tv;
     SharedPreferences prefs;
     TextView status, pictureModeView;
@@ -258,6 +259,7 @@ public class MainActivity extends Activity {
         LinearLayout tools = row();
         tools.addView(button("Backup", v -> backup()), weight());
         tools.addView(button("Restore", v -> chooseRestore()), weight());
+        tools.addView(button("Disconnect", v -> confirmDisconnect()), weight());
         root.addView(tools);
 
         pictureModeView = text("Picture mode: –", 14, FG);
@@ -285,6 +287,7 @@ public class MainActivity extends Activity {
             h.setPadding(0, dp(14), 0, dp(4));
             list.addView(h);
             for (int i = 1; i < sec.length; i++) list.addView(settingRow(settings.get(sec[i])));
+            if (sec[0].startsWith("White Balance – 2")) list.addView(button("Reset 2-point to 0", v -> confirmResetWb2()));
         }
 
         wb20Grid = new Grid("White Balance – 20 point", "wb20mode", "wb20interval", INTERVALS,
@@ -334,9 +337,11 @@ public class MainActivity extends Activity {
             r.addView(sp, new LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT));
         } else {
             Button minus = button("−", v -> step(s, -1));
-            minus.setOnLongClickListener(v -> { step(s, -5); return true; });
             Button plus = button("+", v -> step(s, +1));
-            plus.setOnLongClickListener(v -> { step(s, +5); return true; });
+            if (!SMALL_RANGE.contains(s.key)) {       // hold to keep stepping
+                repeatOnHold(minus, () -> step(s, -1));
+                repeatOnHold(plus, () -> step(s, +1));
+            }
             TextView val = text("–", 18, Color.WHITE);
             val.setGravity(Gravity.CENTER);
             val.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -348,6 +353,40 @@ public class MainActivity extends Activity {
         }
         s.row = r;
         return r;
+    }
+
+    // ---- hold-to-repeat -----------------------------------------------------------------------
+    // Press: one step at once. Hold: after 400 ms keep stepping, every 120 ms, then every 50 ms
+    // after ten steps. Release stops. The coalescer turns the burst into one or two writes.
+    // Narrow controls (shadow detail -5..5, gamma adjust -3..3) only step on taps.
+
+    static final List<String> SMALL_RANGE = Arrays.asList("brightness", "gamma1886", "gamma2084", "gammahlg");
+
+    void repeatOnHold(Button b, Runnable stepOnce) {
+        final int[] count = {0};
+        final Runnable[] tick = new Runnable[1];
+        tick[0] = () -> {
+            stepOnce.run();
+            count[0]++;
+            main.postDelayed(tick[0], count[0] < 10 ? 120 : 50);
+        };
+        b.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    v.setPressed(true);
+                    count[0] = 0;
+                    stepOnce.run();
+                    main.postDelayed(tick[0], 400);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    v.setPressed(false);
+                    main.removeCallbacks(tick[0]);
+                    return true;
+                default:
+                    return true;
+            }
+        });
     }
 
     void showNumeric(Setting s, Integer v, boolean pending) {
@@ -451,13 +490,29 @@ public class MainActivity extends Activity {
     }
 
     /** Runs on the worker thread. */
+    /** Picture mode last read from the TV. Each mode (e.g. Movie vs Movie HDR) has its own settings. */
+    volatile String currentMode;
+
+    /** Worker thread: reads the picture mode, updates the header, and returns it (null if unreadable). */
+    String readPictureMode() throws Exception {
+        JSONObject pm = tv.call("pictureModeControl", null);
+        JSONObject pmr = pm.optJSONObject("result");
+        String mode = pmr != null ? pmr.optString("pictureMode", null) : null;
+        String shown = mode != null ? mode : TvClient.errorOf(pm);
+        ui(() -> pictureModeView.setText("Picture mode: " + shown));
+        if (mode != null && currentMode != null && !mode.equals(currentMode)) {
+            // SDR <-> HDR (or a manual mode change) swaps every setting: cached grids are stale.
+            wb20Grid.loaded = false;
+            cmsGrid.loaded = false;
+        }
+        if (mode != null) currentMode = mode;
+        return mode;
+    }
+
     void readAllNow() {
         long t0 = System.currentTimeMillis();
         try {
-            JSONObject pm = tv.call("pictureModeControl", null);
-            JSONObject pmr = pm.optJSONObject("result");
-            String mode = pmr != null ? pmr.optString("pictureMode", "?") : TvClient.errorOf(pm);
-            ui(() -> pictureModeView.setText("Picture mode: " + mode));
+            mainLoadedMode = readPictureMode();
 
             readWb2();
             // One call returns contrast, brightness, sharpness, colour and tint.
@@ -597,8 +652,57 @@ public class MainActivity extends Activity {
             pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
             tabButtons[i].setTextColor(i == idx ? ACCENT : DIM);
         }
-        if (idx == 1 && !wb20Grid.loaded) loadGrid(wb20Grid);
-        if (idx == 2 && !cmsGrid.loaded) loadGrid(cmsGrid);
+        if (idx == 0) refreshMain();
+        if (idx == 1) refreshGrid(wb20Grid);
+        if (idx == 2) refreshGrid(cmsGrid);
+    }
+
+    /**
+     * Opening a grid tab costs two calls when nothing changed: read the picture mode and the
+     * grid's mode switch (20 point mode / Colour Space). If the picture mode changed since the
+     * grid was loaded (e.g. SDR -> HDR), the whole grid is reloaded.
+     */
+    void refreshGrid(Grid g) {
+        if (!g.loaded) { loadGrid(g); return; }
+        ensureClient();
+        int start = firstVisibleRow(g);
+        bg(() -> {
+            try {
+                String mode = readPictureMode();
+                if (!g.loaded || mode == null || !mode.equals(g.loadedMode)) {
+                    setStatus("Picture mode is now " + mode + " – reloading…", false);
+                    loadGridNow(g, start);
+                } else {
+                    readOne(settings.get(g.modeKey));
+                }
+            } catch (Exception e) {
+                setStatus("Read failed: " + e.getMessage(), true);
+            }
+        });
+    }
+
+    volatile String mainLoadedMode;
+
+    /** Back on Main: one call to check the picture mode; re-read everything only if it changed. */
+    void refreshMain() {
+        if (tv == null || tv.token == null || mainLoadedMode == null) return;
+        bg(() -> {
+            try {
+                String mode = readPictureMode();
+                if (mode != null && !mode.equals(mainLoadedMode)) {
+                    setStatus("Picture mode is now " + mode + " – reloading…", false);
+                    readAllNow();
+                }
+            } catch (Exception e) {
+                setStatus("Read failed: " + e.getMessage(), true);
+            }
+        });
+    }
+
+    int firstVisibleRow(Grid g) {
+        int scrollY = pages[g == wb20Grid ? 1 : 2].getScrollY();
+        for (int i = 0; i < g.rowViews.length; i++) if (g.rowViews[i].getBottom() > scrollY) return i;
+        return 0;
     }
 
     /** A selector (20-point interval or CMS colour) whose every option has its own R/G/B values. */
@@ -613,6 +717,7 @@ public class MainActivity extends Activity {
         boolean loaded = false;
         int lastRow = -1;
         String selected;          // row the TV has selected (worker thread only); null = unknown
+        String loadedMode;        // picture mode the values were read in
         View[] rowViews;
 
         Grid(String title, String modeKey, String selectorKey, String[] options, String[] rgbKeys) {
@@ -637,6 +742,7 @@ public class MainActivity extends Activity {
         h.setPadding(0, dp(10), 0, dp(4));
         page.addView(h);
         page.addView(settingRow(settings.get(g.modeKey)));
+        if (g == wb20Grid) page.addView(button("Reset all 20 points to 0", v -> confirmResetWb20()));
 
         LinearLayout head = row();
         head.addView(text("", 13, DIM), new LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -662,9 +768,9 @@ public class MainActivity extends Activity {
                 LinearLayout cell = row();
                 cell.setGravity(Gravity.CENTER);
                 Button minus = smallButton("−", v -> gridStep(g, ri, ci, -1));
-                minus.setOnLongClickListener(v -> { gridStep(g, ri, ci, -5); return true; });
                 Button plus = smallButton("+", v -> gridStep(g, ri, ci, +1));
-                plus.setOnLongClickListener(v -> { gridStep(g, ri, ci, +5); return true; });
+                repeatOnHold(minus, () -> gridStep(g, ri, ci, -1));
+                repeatOnHold(plus, () -> gridStep(g, ri, ci, +1));
                 TextView val = text("–", 16, DIM);
                 val.setGravity(Gravity.CENTER);
                 val.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -679,7 +785,7 @@ public class MainActivity extends Activity {
             page.addView(r);
         }
 
-        TextView hint = text("Tap −/+ to step 1, long-press for 5, tap a number to type it. "
+        TextView hint = text("Tap −/+ to step 1, hold to keep stepping, tap a number to type it. "
                 + "Read reloads every row.", 12, DIM);
         hint.setPadding(0, dp(8), 0, dp(8));
         page.addView(hint);
@@ -716,12 +822,7 @@ public class MainActivity extends Activity {
         ensureClient();
         setStatus("Loading " + g.options.length + " rows…", false);
         // Start from the first row on screen so what you see fills in first.
-        int scrollY = pages[g == wb20Grid ? 1 : 2].getScrollY();
-        int first = 0;
-        for (int i = 0; i < g.rowViews.length; i++) {
-            if (g.rowViews[i].getBottom() > scrollY) { first = i; break; }
-        }
-        final int start = first;
+        final int start = firstVisibleRow(g);
         bg(() -> loadGridNow(g, start));
     }
 
@@ -729,6 +830,7 @@ public class MainActivity extends Activity {
     void loadGridNow(Grid g, int start) {
         long t0 = System.currentTimeMillis();
         try {
+            String mode = readPictureMode();
             readOne(settings.get(g.modeKey));
             JSONObject cur = tv.call(g.selector.method, null).optJSONObject("result");
             String original = cur != null ? cur.optString(g.selector.param, null) : null;
@@ -758,6 +860,7 @@ public class MainActivity extends Activity {
                 markRow(g, back);
             }
             g.loaded = true;
+            g.loadedMode = mode;
             long ms = System.currentTimeMillis() - t0;
             if (refused == g.options.length)
                 setStatus("TV refused row selection – check " + settings.get(g.modeKey).label, true);
@@ -818,6 +921,117 @@ public class MainActivity extends Activity {
         g.vals[i][c] = echo;
         r.value = echo;
         return r;
+    }
+
+    // ---- resets + disconnect ------------------------------------------------------------------
+    // There is no IP command for the TV's own "Reset" in White Balance, so these write 0 to every value
+    // (which is what that reset does). Run Backup first if you might want the old values back.
+
+    void confirm(String title, String message, String action, Runnable r) {
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton(action, (d, w) -> r.run())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    void confirmResetWb2() {
+        confirm("Reset 2-point white balance?",
+                "Sets all six gains and offsets to 0 in the current picture mode (" + currentMode + ").",
+                "Reset", () -> {
+                    ensureClient();
+                    bg(() -> {
+                        try {
+                            JSONObject p = new JSONObject();
+                            for (String k : WB2_KEYS) p.put(k, 0);
+                            String err = TvClient.errorOf(tv.call(WB2, p));
+                            readWb2();
+                            if (err != null) setStatus("Reset 2-point ✗ " + err, true);
+                            else setStatus("2-point white balance reset to 0", false);
+                        } catch (Exception e) {
+                            setStatus("Reset failed: " + e.getMessage(), true);
+                        }
+                    });
+                });
+    }
+
+    void confirmResetWb20() {
+        confirm("Reset all 20 points?",
+                "Sets Red, Green and Blue to 0 at every 20-point step in the current picture mode ("
+                        + currentMode + "). 20 point mode must be On.",
+                "Reset", () -> {
+                    ensureClient();
+                    bg(this::resetWb20Now);
+                });
+    }
+
+    /** Worker thread. Skips cells already at 0, so a partly reset grid only costs what's left. */
+    void resetWb20Now() {
+        Grid g = wb20Grid;
+        long t0 = System.currentTimeMillis();
+        int writes = 0;
+        try {
+            if (!g.loaded) loadGridNow(g, 0);
+            for (int i = 0; i < g.options.length; i++) {
+                boolean allZero = true;
+                for (int c = 0; c < 3; c++) if (g.vals[i][c] == null || g.vals[i][c] != 0) allZero = false;
+                if (allZero) continue;
+                setStatus("Resetting " + g.options[i] + "…", false);
+                String err = TvClient.errorOf(tv.call(g.selector.method,
+                        new JSONObject().put(g.selector.param, g.options[i])));
+                if (err != null) {
+                    g.selected = null;
+                    setStatus("Reset stopped at " + g.options[i] + " ✗ " + err + " – is 20 point mode On?", true);
+                    return;
+                }
+                g.selected = g.options[i];
+                markRow(g, i);
+                for (int c = 0; c < 3; c++) {
+                    if (g.vals[i][c] != null && g.vals[i][c] == 0) continue;
+                    Setting ch = g.rgb[c];
+                    JSONObject resp = tv.call(ch.method, new JSONObject().put(ch.param, 0));
+                    writes++;
+                    Integer echo = echoed(resp, ch.param);
+                    if (echo == null) {
+                        JSONObject rr = tv.call(ch.method, null).optJSONObject("result");
+                        echo = rr != null && rr.opt(ch.param) instanceof Number ? ((Number) rr.opt(ch.param)).intValue() : null;
+                    }
+                    g.vals[i][c] = echo;
+                    showCell(g, i, c);
+                }
+            }
+            setStatus("20-point reset to 0 (" + writes + " writes, " + (System.currentTimeMillis() - t0) + " ms)", false);
+        } catch (Exception e) {
+            setStatus("Reset failed: " + e.getMessage(), true);
+        }
+    }
+
+    void confirmDisconnect() {
+        confirm("Disconnect from the TV?",
+                "Forgets the pairing on this phone. Tap Pair to connect again. "
+                        + "(To remove the phone on the TV too: Settings → Connection → External Device Manager → Device Connection Manager.)",
+                "Disconnect", this::disconnect);
+    }
+
+    void disconnect() {
+        exec.shutdownNow();                                   // drop any queued TV calls
+        exec = Executors.newSingleThreadExecutor();
+        main.removeCallbacksAndMessages(null);                // drop pending coalesced writes
+        slots.clear();
+        prefs.edit().remove("token").apply();
+        tv.token = null;
+        currentMode = null;
+        mainLoadedMode = null;
+        pictureModeView.setText("Picture mode: –");
+        for (Setting st : settings.values()) { st.value = null; st.available = true; showValue(st); }
+        for (Grid g : new Grid[]{wb20Grid, cmsGrid}) {
+            g.loaded = false;
+            g.selected = null;
+            g.loadedMode = null;
+            for (int i = 0; i < g.options.length; i++) for (int c = 0; c < 3; c++) { g.vals[i][c] = null; showCell(g, i, c); }
+        }
+        setStatus("Disconnected – tap Pair to connect again", false);
     }
 
     // ---- backup / restore -------------------------------------------------------------------

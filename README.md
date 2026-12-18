@@ -28,20 +28,24 @@ Older versions are on the [Releases page](https://github.com/devoker666/SamsungC
 1. Enter the TV's IP address. The port is **1516** for 2020 and newer TVs, **1515** for 2019 and older.
 2. Tap **Pair** and accept the prompt on the TV. This is only needed once.
 3. Tap **Backup** before changing anything. **Restore** puts every saved value back.
+   **Disconnect** forgets the pairing on the phone.
 4. Make your adjustments on the three tabs:
    - **Main:** backlight, contrast, brightness, colour, tint, sharpness, colour tone, local dimming,
      gamma (which follows the content: 2.2/BT.1886 for SDR, ST.2084 for HDR10, HLG), 2-point white balance, RGB Only mode.
    - **20-point:** all 20 white-balance steps in one grid. Turn **20 point mode** on first.
+     **Reset all 20 points to 0** clears them (the 2-point section has its own reset).
    - **CMS:** all 6 colours in one grid. Set **Colour Space** to **Custom** first.
 
 Tips:
 
-- Tap **−/+** to change a value by 1, long-press to change it by 5, or tap the number to type a value.
+- Tap **−/+** to change a value by 1, or **hold** it to keep stepping (it speeds up after ten steps). Tap the number to type a value.
+  Shadow Detail and the gamma adjustments have only a few steps, so they change on taps only.
 - Quick repeated taps are combined into a single write. A **yellow** number means the write is still pending, and **white** means the TV has confirmed the value.
 - The status line shows each result and how long it took. **✗** means the TV refused the change, usually because the
   current mode doesn't allow it (for example, CMS values when Colour Space isn't Custom).
 
-Settings apply to the **current picture mode and input**, just like the TV menu.
+Settings apply to the **current picture mode and input**, just like the TV menu. When the TV switches
+between SDR and HDR, the app notices the new picture mode and reloads the tab you're on.
 
 ## Compatibility
 
