@@ -27,8 +27,14 @@ Older versions are on the [Releases page](https://github.com/devoker666/SamsungC
 
 1. Enter the TV's IP address. The port is **1516** for 2020 and newer TVs, **1515** for 2019 and older.
 2. Tap **Pair** and accept the prompt on the TV. This is only needed once.
-3. Tap **Backup** before changing anything. **Restore** puts every saved value back.
+3. Tap **Backup** before changing anything. Give it a name (the default is the picture mode,
+   SDR/HDR10/HLG and the date). **Backups** lists them: tap one to **Restore** or **Delete** it.
    **Disconnect** forgets the pairing on the phone.
+
+   Backup and Restore cover everything in the current picture mode, including settings the TV
+   normally locks: they briefly turn 20 point mode On, set Colour Space to Custom and (in SDR) set
+   Gamma to BT.1886, then put each switch back to its saved value. Gamma is only restored when the
+   TV is showing the same kind of content (SDR/HDR) as when the backup was taken.
 4. Make your adjustments on the three tabs:
    - **Main:** backlight, contrast, brightness, colour, tint, sharpness, colour tone, local dimming,
      gamma (which follows the content: 2.2/BT.1886 for SDR, ST.2084 for HDR10, HLG), 2-point white balance, RGB Only mode.

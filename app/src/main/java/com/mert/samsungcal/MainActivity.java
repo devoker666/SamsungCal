@@ -258,7 +258,7 @@ public class MainActivity extends Activity {
 
         LinearLayout tools = row();
         tools.addView(button("Backup", v -> backup()), weight());
-        tools.addView(button("Restore", v -> chooseRestore()), weight());
+        tools.addView(button("Backups", v -> chooseRestore()), weight());
         tools.addView(button("Disconnect", v -> confirmDisconnect()), weight());
         root.addView(tools);
 
@@ -1035,39 +1035,140 @@ public class MainActivity extends Activity {
     }
 
     // ---- backup / restore -------------------------------------------------------------------
-    // Saves every readable control, plus every 20-point step and every CMS colour where the TV allows it.
+    // A backup holds every setting of the current picture mode, including the ones the TV locks
+    // in that mode: Backup and Restore briefly switch 20 point mode On, Colour Space to Custom and
+    // (in SDR) Gamma to BT.1886 to reach them, then put each switch back to its own value.
+
+    /** Values with special handling: mode switches, grid selectors/cells and gamma adjusts. */
+    static final List<String> SPECIAL = Arrays.asList("wb20mode", "colorspace", "gammamode",
+            "wb20interval", "wb20red", "wb20green", "wb20blue",
+            "cmscolor", "cmsred", "cmsgreen", "cmsblue", "gamma1886", "gamma2084", "gammahlg");
+    static final String[] WB20_RGB = {"wb20red", "wb20green", "wb20blue"};
+    static final String[] CMS_RGB = {"cmsred", "cmsgreen", "cmsblue"};
+
+    static String contentOf(String gammaMode) {
+        if ("ST.2084".equals(gammaMode)) return "HDR10";
+        if ("HLG".equals(gammaMode)) return "HLG";
+        return "SDR";
+    }
+
+    /** Worker thread: the setting's current value, or null if the TV won't say. */
+    Object readValue(String key) throws Exception {
+        Setting st = settings.get(key);
+        JSONObject r = tv.call(st.method, null).optJSONObject("result");
+        return r != null && r.has(st.param) ? r.get(st.param) : null;
+    }
+
+    /** Worker thread: writes one setting; returns null when accepted, else the error. */
+    String writeValue(String key, Object value) throws Exception {
+        Setting st = settings.get(key);
+        return TvClient.errorOf(tv.call(st.method, new JSONObject().put(st.param, value)));
+    }
+
+    // ---- backup
 
     void backup() {
         ensureClient();
-        setStatus("Backing up…", false);
         bg(() -> {
             try {
-                JSONObject out = new JSONObject();
-                JSONObject pm = tv.call("pictureModeControl", null).optJSONObject("result");
-                if (pm != null) out.put("pictureMode", pm.optString("pictureMode"));
-
-                JSONObject wb2 = tv.call(WB2, null).optJSONObject("result");
-                if (wb2 != null) { wb2.remove("AccessToken"); out.put("wb2", wb2); }
-
-                JSONObject plain = new JSONObject();
-                for (Setting s : settings.values()) {
-                    if (WB2.equals(s.method)) continue;
-                    JSONObject res = tv.call(s.method, null).optJSONObject("result");
-                    if (res != null && res.has(s.param)) plain.put(s.key, res.get(s.param));
-                }
-                out.put("settings", plain);
-
-                out.put("wb20points", sweep("wb20interval", INTERVALS, new String[]{"wb20red", "wb20green", "wb20blue"}));
-                out.put("cmspoints", sweep("cmscolor", CMS_COLORS, new String[]{"cmsred", "cmsgreen", "cmsblue"}));
-
-                String name = "backup_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".json";
-                Files.write(new File(getFilesDir(), name).toPath(), out.toString(2).getBytes(StandardCharsets.UTF_8));
-                readAllNow();
-                setStatus("Saved " + name, false);
+                String mode = readPictureMode();
+                Object gm = readValue("gammamode");
+                String def = (mode == null ? "Backup" : mode) + " " + contentOf(gm == null ? null : String.valueOf(gm)) + " "
+                        + new SimpleDateFormat("yyyy-MM-dd HH.mm", Locale.US).format(new Date());
+                ui(() -> {
+                    EditText e = edit(def, InputType.TYPE_CLASS_TEXT);
+                    new AlertDialog.Builder(this)
+                            .setTitle("Backup name")
+                            .setView(e)
+                            .setPositiveButton("Save", (d, w) -> {
+                                String name = e.getText().toString().trim();
+                                bg(() -> backupNow(name.isEmpty() ? def : name));
+                            })
+                            .setNegativeButton("Cancel", null)
+                            .show();
+                });
             } catch (Exception e) {
                 setStatus("Backup failed: " + e.getMessage(), true);
             }
         });
+    }
+
+    /** Worker thread. */
+    void backupNow(String name) {
+        setStatus("Backing up…", false);
+        long t0 = System.currentTimeMillis();
+        List<String> missed = new ArrayList<>();
+        try {
+            JSONObject out = new JSONObject();
+            String mode = readPictureMode();
+            out.put("name", name);
+            out.put("created", new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date()));
+            out.put("pictureMode", mode);
+            out.put("format", 2);
+
+            JSONObject wb2 = tv.call(WB2, null).optJSONObject("result");
+            if (wb2 != null) { wb2.remove("AccessToken"); out.put("wb2", wb2); } else missed.add("2-point WB");
+
+            JSONObject plain = new JSONObject();
+            for (Setting st : settings.values()) {
+                if (WB2.equals(st.method) || (SPECIAL.contains(st.key) && !isSwitch(st.key))) continue;
+                Object v = readValue(st.key);
+                if (v != null) plain.put(st.key, v); else missed.add(st.label);
+            }
+            String gm = plain.has("gammamode") ? plain.getString("gammamode") : null;
+            String content = contentOf(gm);
+            out.put("content", content);
+
+            // Gamma adjust. In SDR the BT.1886 slider only exists while Gamma is BT.1886.
+            if (content.equals("SDR")) {
+                boolean temp = gm != null && !gm.equals("BT.1886") && writeValue("gammamode", "BT.1886") == null;
+                Object v = readValue("gamma1886");
+                if (v != null) plain.put("gamma1886", v); else missed.add("BT.1886 adjust");
+                if (temp) writeValue("gammamode", gm);
+            } else {
+                String k = content.equals("HDR10") ? "gamma2084" : "gammahlg";
+                Object v = readValue(k);
+                if (v != null) plain.put(k, v); else missed.add(settings.get(k).label);
+            }
+
+            // 20-point WB: needs 20 point mode On to step through the points.
+            String wbMode = plain.optString("wb20mode", null);
+            boolean wbTemp = !"On".equals(wbMode) && writeValue("wb20mode", "On") == null;
+            Object interval = readValue("wb20interval");
+            if (interval != null) plain.put("wb20interval", interval);
+            JSONObject wb20 = sweep("wb20interval", INTERVALS, WB20_RGB);
+            if (wb20.length() < INTERVALS.length) missed.add("20-point WB (" + wb20.length() + "/20)");
+            out.put("wb20points", wb20);
+            if (wbTemp) writeValue("wb20mode", wbMode);
+
+            // CMS: needs Colour Space = Custom.
+            String cs = plain.optString("colorspace", null);
+            boolean csTemp = !"Custom".equals(cs) && writeValue("colorspace", "Custom") == null;
+            Object cmsColor = readValue("cmscolor");
+            if (cmsColor != null) plain.put("cmscolor", cmsColor);
+            JSONObject cms = sweep("cmscolor", CMS_COLORS, CMS_RGB);
+            if (cms.length() < CMS_COLORS.length) missed.add("CMS (" + cms.length() + "/6)");
+            out.put("cmspoints", cms);
+            if (csTemp) writeValue("colorspace", cs);
+
+            out.put("settings", plain);
+            String file = "backup_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".json";
+            Files.write(new File(getFilesDir(), file).toPath(), out.toString(2).getBytes(StandardCharsets.UTF_8));
+            long ms = System.currentTimeMillis() - t0;
+            if (missed.isEmpty()) setStatus("Saved \"" + name + "\" (" + ms + " ms)", false);
+            else setStatus("Saved \"" + name + "\", couldn't read: " + shortList(missed), true);
+        } catch (Exception e) {
+            setStatus("Backup failed: " + e.getMessage(), true);
+        }
+    }
+
+    static boolean isSwitch(String key) {
+        return key.equals("wb20mode") || key.equals("colorspace") || key.equals("gammamode");
+    }
+
+    static String shortList(List<String> items) {
+        if (items.size() <= 5) return String.join(", ", items);
+        return String.join(", ", items.subList(0, 5)) + " +" + (items.size() - 5) + " more";
     }
 
     /** Steps a selector (20-point interval or CMS colour) through every option and reads R/G/B at each. */
@@ -1080,9 +1181,9 @@ public class MainActivity extends Activity {
             if (TvClient.errorOf(tv.call(sel.method, new JSONObject().put(sel.param, opt))) != null) continue;
             JSONObject rgb = new JSONObject();
             for (String k : rgbKeys) {
-                Setting s = settings.get(k);
-                JSONObject r = tv.call(s.method, null).optJSONObject("result");
-                if (r != null && r.has(s.param)) rgb.put(k, r.get(s.param));
+                Setting st = settings.get(k);
+                JSONObject r = tv.call(st.method, null).optJSONObject("result");
+                if (r != null && r.has(st.param)) rgb.put(k, r.get(st.param));
             }
             points.put(opt, rgb);
         }
@@ -1092,82 +1193,162 @@ public class MainActivity extends Activity {
         return points;
     }
 
-    void chooseRestore() {
+    // ---- list / restore / delete
+
+    static class BackupInfo {
+        File file;
+        String name, pictureMode, content, created;
+    }
+
+    List<BackupInfo> listBackups() {
+        List<BackupInfo> list = new ArrayList<>();
         File[] files = getFilesDir().listFiles((d, n) -> n.startsWith("backup_") && n.endsWith(".json"));
-        if (files == null || files.length == 0) { setStatus("No backups yet", true); return; }
-        Arrays.sort(files, (a, b) -> b.getName().compareTo(a.getName()));
-        String[] names = new String[files.length];
-        for (int i = 0; i < files.length; i++) names[i] = files[i].getName();
+        if (files == null) return list;
+        Arrays.sort(files, (x, y) -> y.getName().compareTo(x.getName()));
+        for (File f : files) {
+            BackupInfo b = new BackupInfo();
+            b.file = f;
+            try {
+                JSONObject j = new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+                b.name = j.optString("name", null);
+                b.pictureMode = j.optString("pictureMode", null);
+                b.content = j.optString("content", null);
+                b.created = j.optString("created", null);
+            } catch (Exception ignored) {}
+            if (b.name == null || b.name.isEmpty()) b.name = f.getName().replace(".json", "");
+            list.add(b);
+        }
+        return list;
+    }
+
+    void chooseRestore() {
+        List<BackupInfo> list = listBackups();
+        if (list.isEmpty()) { setStatus("No backups yet", true); return; }
+        String[] labels = new String[list.size()];
+        for (int i = 0; i < labels.length; i++) labels[i] = list.get(i).name;
         new AlertDialog.Builder(this)
-                .setTitle("Restore which backup?")
-                .setItems(names, (d, i) -> new AlertDialog.Builder(this)
-                        .setTitle("Restore " + names[i] + "?")
-                        .setMessage("This writes the saved values back to the TV in the current picture mode.")
-                        .setPositiveButton("Restore", (d2, w) -> restore(files[i]))
-                        .setNegativeButton("Cancel", null)
-                        .show())
+                .setTitle("Backups")
+                .setItems(labels, (d, i) -> backupActions(list.get(i)))
+                .setNegativeButton("Close", null)
                 .show();
     }
 
-    void restore(File f) {
-        ensureClient();
-        setStatus("Restoring " + f.getName() + "…", false);
-        bg(() -> {
-            int ok = 0, failed = 0;
-            try {
-                JSONObject in = new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
-                JSONObject plain = in.optJSONObject("settings");
-                // Modes first, because they decide which other controls are writable.
-                List<String> order = new ArrayList<>(Arrays.asList("colorspace", "wb20mode", "gammamode"));
-                for (String k : settings.keySet()) if (!order.contains(k)) order.add(k);
-                if (plain != null) {
-                    for (String k : order) {
-                        Setting s = settings.get(k);
-                        if (s == null || WB2.equals(s.method) || !plain.has(k)) continue;
-                        if (TvClient.errorOf(tv.call(s.method, new JSONObject().put(s.param, plain.get(k)))) == null) ok++;
-                        else failed++;
-                    }
-                }
-                JSONObject wb2 = in.optJSONObject("wb2");
-                if (wb2 != null) {
-                    JSONObject p = new JSONObject();
-                    for (String k : WB2_KEYS) if (wb2.has(k)) p.put(k, wb2.get(k));
-                    if (TvClient.errorOf(tv.call(WB2, p)) == null) ok++; else failed++;
-                }
-                int[] counts = {ok, failed};
-                restorePoints(in.optJSONObject("wb20points"), "wb20interval", counts);
-                restorePoints(in.optJSONObject("cmspoints"), "cmscolor", counts);
-                if (plain != null) {   // put the selectors back where they were
-                    for (String k : new String[]{"wb20interval", "cmscolor"}) {
-                        Setting s = settings.get(k);
-                        if (plain.has(k)) tv.call(s.method, new JSONObject().put(s.param, plain.get(k)));
-                    }
-                }
-                readAllNow();
-                wb20Grid.loaded = false;
-                cmsGrid.loaded = false;
-                wb20Grid.selected = null;
-                cmsGrid.selected = null;
-                if (currentTab == 1) loadGridNow(wb20Grid, 0);
-                if (currentTab == 2) loadGridNow(cmsGrid, 0);
-                setStatus("Restore done: " + counts[0] + " ok, " + counts[1] + " refused", counts[1] > 0);
-            } catch (Exception e) {
-                setStatus("Restore failed: " + e.getMessage(), true);
-            }
-        });
+    void backupActions(BackupInfo b) {
+        String taken = (b.pictureMode == null ? "unknown mode" : b.pictureMode)
+                + (b.content == null ? "" : " (" + b.content + ")");
+        String now = currentMode == null ? "unknown (tap Read)" : currentMode;
+        String msg = "Taken in: " + taken + (b.created == null ? "" : "\nCreated: " + b.created)
+                + "\nTV is now in: " + now
+                + (b.pictureMode != null && currentMode != null && !b.pictureMode.equals(currentMode)
+                    ? "\n\n⚠ Different picture mode: the values will be written into " + currentMode + "." : "");
+        new AlertDialog.Builder(this)
+                .setTitle(b.name)
+                .setMessage(msg)
+                .setPositiveButton("Restore", (d, w) -> { ensureClient(); bg(() -> restoreNow(b)); })
+                .setNeutralButton("Delete", (d, w) -> confirm("Delete backup?", "\"" + b.name + "\" will be removed from this phone.",
+                        "Delete", () -> setStatus(b.file.delete() ? "Deleted \"" + b.name + "\"" : "Couldn't delete \"" + b.name + "\"",
+                                b.file.exists())))
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
-    void restorePoints(JSONObject points, String selectorKey, int[] counts) throws Exception {
-        if (points == null) return;
+    /** Worker thread. */
+    void restoreNow(BackupInfo b) {
+        setStatus("Restoring \"" + b.name + "\"…", false);
+        long t0 = System.currentTimeMillis();
+        List<String> refused = new ArrayList<>();
+        int[] ok = {0};
+        try {
+            JSONObject in = new JSONObject(new String(Files.readAllBytes(b.file.toPath()), StandardCharsets.UTF_8));
+            JSONObject plain = in.optJSONObject("settings");
+            if (plain == null) plain = new JSONObject();
+            readPictureMode();
+
+            // 1. Ordinary settings.
+            for (Setting st : settings.values()) {
+                if (WB2.equals(st.method) || SPECIAL.contains(st.key) || !plain.has(st.key)) continue;
+                tally(writeValue(st.key, plain.get(st.key)), st.label, ok, refused);
+            }
+
+            // 2. 2-point white balance (all six together).
+            JSONObject wb2 = in.optJSONObject("wb2");
+            if (wb2 != null) {
+                JSONObject p = new JSONObject();
+                for (String k : WB2_KEYS) if (wb2.has(k)) p.put(k, wb2.get(k));
+                tally(TvClient.errorOf(tv.call(WB2, p)), "2-point WB", ok, refused);
+            }
+
+            // 3. Gamma, only when the TV shows the same kind of content as the backup.
+            Object curGm = readValue("gammamode");
+            String curContent = contentOf(curGm == null ? null : String.valueOf(curGm));
+            String savedGm = plain.optString("gammamode", null);
+            String savedContent = in.optString("content", contentOf(savedGm));
+            if (!savedContent.equals(curContent)) {
+                refused.add("gamma (backup is " + savedContent + ", TV shows " + curContent + ")");
+            } else if (curContent.equals("SDR")) {
+                if (plain.has("gamma1886")) {
+                    String e = writeValue("gammamode", "BT.1886");
+                    if (e == null) tally(writeValue("gamma1886", plain.get("gamma1886")), "BT.1886 adjust", ok, refused);
+                    else refused.add("BT.1886 adjust");
+                }
+                if (savedGm != null) tally(writeValue("gammamode", savedGm), "Gamma", ok, refused);
+            } else {
+                String k = curContent.equals("HDR10") ? "gamma2084" : "gammahlg";
+                if (plain.has(k)) tally(writeValue(k, plain.get(k)), settings.get(k).label, ok, refused);
+            }
+
+            // 4. 20-point WB: unlock, write every point, then restore the switch and selected step.
+            JSONObject wb20 = in.optJSONObject("wb20points");
+            if (wb20 != null && wb20.length() > 0) {
+                String e = writeValue("wb20mode", "On");
+                if (e != null) refused.add("20-point WB (" + e + ")");
+                else restorePoints(wb20, "wb20interval", "20pt ", ok, refused);
+            }
+            if (plain.has("wb20interval")) writeValue("wb20interval", plain.get("wb20interval"));
+            if (plain.has("wb20mode")) tally(writeValue("wb20mode", plain.get("wb20mode")), "20 point mode", ok, refused);
+
+            // 5. CMS: unlock with Custom, write every colour, then restore Colour Space and selection.
+            JSONObject cms = in.optJSONObject("cmspoints");
+            if (cms != null && cms.length() > 0) {
+                String e = writeValue("colorspace", "Custom");
+                if (e != null) refused.add("CMS (" + e + ")");
+                else restorePoints(cms, "cmscolor", "CMS ", ok, refused);
+            }
+            if (plain.has("cmscolor")) writeValue("cmscolor", plain.get("cmscolor"));
+            if (plain.has("colorspace")) tally(writeValue("colorspace", plain.get("colorspace")), "Colour Space", ok, refused);
+
+            wb20Grid.loaded = false;
+            cmsGrid.loaded = false;
+            wb20Grid.selected = null;
+            cmsGrid.selected = null;
+            readAllNow();
+            if (currentTab == 1) loadGridNow(wb20Grid, 0);
+            if (currentTab == 2) loadGridNow(cmsGrid, 0);
+            long ms = System.currentTimeMillis() - t0;
+            if (refused.isEmpty()) setStatus("Restored \"" + b.name + "\": " + ok[0] + " values (" + ms + " ms)", false);
+            else setStatus("Restored " + ok[0] + " values; not restored: " + shortList(refused), true);
+        } catch (Exception e) {
+            setStatus("Restore failed: " + e.getMessage(), true);
+        }
+    }
+
+    static void tally(String err, String label, int[] ok, List<String> refused) {
+        if (err == null) ok[0]++; else refused.add(label);
+    }
+
+    void restorePoints(JSONObject points, String selectorKey, String prefix, int[] ok, List<String> refused) throws Exception {
         Setting sel = settings.get(selectorKey);
         for (java.util.Iterator<String> it = points.keys(); it.hasNext(); ) {
             String opt = it.next();
-            if (TvClient.errorOf(tv.call(sel.method, new JSONObject().put(sel.param, opt))) != null) { counts[1]++; continue; }
+            if (TvClient.errorOf(tv.call(sel.method, new JSONObject().put(sel.param, opt))) != null) {
+                refused.add(prefix + opt);
+                continue;
+            }
             JSONObject rgb = points.getJSONObject(opt);
             for (java.util.Iterator<String> k = rgb.keys(); k.hasNext(); ) {
-                Setting s = settings.get(k.next());
-                if (TvClient.errorOf(tv.call(s.method, new JSONObject().put(s.param, rgb.get(s.key)))) == null) counts[0]++;
-                else counts[1]++;
+                Setting st = settings.get(k.next());
+                tally(TvClient.errorOf(tv.call(st.method, new JSONObject().put(st.param, rgb.get(st.key)))),
+                        prefix + opt + " " + st.label, ok, refused);
             }
         }
     }
