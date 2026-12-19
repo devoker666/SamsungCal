@@ -28,7 +28,9 @@ Older versions are on the [Releases page](https://github.com/devoker666/SamsungC
 1. Enter the TV's IP address. The port is **1516** for 2020 and newer TVs, **1515** for 2019 and older.
 2. Tap **Pair** and accept the prompt on the TV. This is only needed once.
 3. Tap **Backup** before changing anything. Give it a name (the default is the picture mode,
-   SDR/HDR10/HLG and the date). **Backups** lists them: tap one to **Restore** or **Delete** it.
+   SDR/HDR10/HLG and the date). **Backups** lists them: tap one to **Restore**, **Export** or **Delete** it.
+   Backups live inside the app and are deleted if you uninstall it, so **Export** the ones you want to
+   keep (to Downloads, Google Drive, …). **Import…** in the Backups list loads an exported `.json` file back.
    **Disconnect** forgets the pairing on the phone.
 
    Backup and Restore cover everything in the current picture mode, including settings the TV

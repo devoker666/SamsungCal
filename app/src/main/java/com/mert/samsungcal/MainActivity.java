@@ -2,7 +2,9 @@ package com.mert.samsungcal;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -25,7 +27,10 @@ import android.widget.TextView;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
@@ -1249,14 +1254,98 @@ public class MainActivity extends Activity {
 
     void chooseRestore() {
         List<BackupInfo> list = listBackups();
-        if (list.isEmpty()) { setStatus("No backups yet", true); return; }
+        if (list.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Backups")
+                    .setMessage("No backups on this phone yet. Tap Backup to make one, or import a saved .json file.")
+                    .setPositiveButton("Import…", (d, w) -> startImport())
+                    .setNegativeButton("Close", null)
+                    .show();
+            return;
+        }
         String[] labels = new String[list.size()];
         for (int i = 0; i < labels.length; i++) labels[i] = list.get(i).name;
         new AlertDialog.Builder(this)
                 .setTitle("Backups")
                 .setItems(labels, (d, i) -> backupActions(list.get(i)))
+                .setPositiveButton("Import…", (d, w) -> startImport())
                 .setNegativeButton("Close", null)
                 .show();
+    }
+
+    // ---- export / import (Android's file picker: Downloads, Google Drive, …) ------------------
+
+    static final int REQ_EXPORT = 41, REQ_IMPORT = 42;
+    File pendingExport;
+    String pendingExportName;
+
+    void startExport(BackupInfo b) {
+        pendingExport = b.file;
+        pendingExportName = b.name;
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/json");
+        i.putExtra(Intent.EXTRA_TITLE, "SamsungCal " + safeFileName(b.name) + ".json");
+        startActivityForResult(i, REQ_EXPORT);
+    }
+
+    void startImport() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");   // some pickers label .json files as text or octet-stream
+        startActivityForResult(i, REQ_IMPORT);
+    }
+
+    /** Letters, digits, spaces and . _ - only, so the name is safe on any storage. */
+    static String safeFileName(String name) {
+        String n = name.replaceAll("[^\\p{L}\\p{N} ._-]", "-").trim();
+        return n.isEmpty() ? "backup" : n;
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if (requestCode == REQ_EXPORT && pendingExport != null) {
+            File src = pendingExport;
+            String name = pendingExportName;
+            new Thread(() -> {
+                try (OutputStream os = getContentResolver().openOutputStream(uri, "wt")) {
+                    os.write(Files.readAllBytes(src.toPath()));
+                    setStatus("Exported \"" + name + "\"", false);
+                } catch (Exception e) {
+                    setStatus("Export failed: " + e.getMessage(), true);
+                }
+            }).start();
+        } else if (requestCode == REQ_IMPORT) {
+            new Thread(() -> importFrom(uri)).start();
+        }
+    }
+
+    void importFrom(Uri uri) {
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                bo.write(buf, 0, n);
+                if (bo.size() > 1_000_000) throw new Exception("file is too large to be a backup");
+            }
+            JSONObject j = new JSONObject(bo.toString("UTF-8"));
+            if (!j.has("settings") && !j.has("wb2")) throw new Exception("not a Samsung Cal backup");
+            if (j.optString("name", "").isEmpty()) {
+                String last = uri.getLastPathSegment();
+                j.put("name", last == null ? "Imported backup" : last.replaceAll(".*[/:]", "").replaceAll("\\.json$", ""));
+            }
+            String file = "backup_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".json";
+            File out = new File(getFilesDir(), file);
+            for (int k = 1; out.exists(); k++) out = new File(getFilesDir(), file.replace(".json", "_" + k + ".json"));
+            Files.write(out.toPath(), j.toString(2).getBytes(StandardCharsets.UTF_8));
+            setStatus("Imported \"" + j.optString("name") + "\" – open Backups to restore it", false);
+        } catch (Exception e) {
+            setStatus("Import failed: " + e.getMessage(), true);
+        }
     }
 
     void backupActions(BackupInfo b) {
@@ -1271,10 +1360,10 @@ public class MainActivity extends Activity {
                 .setTitle(b.name)
                 .setMessage(msg)
                 .setPositiveButton("Restore", (d, w) -> { ensureClient(); bg(() -> restoreNow(b)); })
-                .setNeutralButton("Delete", (d, w) -> confirm("Delete backup?", "\"" + b.name + "\" will be removed from this phone.",
+                .setNeutralButton("Export…", (d, w) -> startExport(b))
+                .setNegativeButton("Delete", (d, w) -> confirm("Delete backup?", "\"" + b.name + "\" will be removed from this phone.",
                         "Delete", () -> setStatus(b.file.delete() ? "Deleted \"" + b.name + "\"" : "Couldn't delete \"" + b.name + "\"",
                                 b.file.exists())))
-                .setNegativeButton("Cancel", null)
                 .show();
     }
 
