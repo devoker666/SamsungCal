@@ -742,7 +742,7 @@ public class MainActivity extends Activity {
         h.setPadding(0, dp(10), 0, dp(4));
         page.addView(h);
         page.addView(settingRow(settings.get(g.modeKey)));
-        if (g == wb20Grid) page.addView(button("Reset all 20 points to 0", v -> confirmResetWb20()));
+        page.addView(button(g == wb20Grid ? "Reset all 20 points to 0" : "Reset all colours to 50", v -> confirmResetGrid(g)));
 
         LinearLayout head = row();
         head.addView(text("", 13, DIM), new LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -956,41 +956,59 @@ public class MainActivity extends Activity {
                 });
     }
 
-    void confirmResetWb20() {
-        confirm("Reset all 20 points?",
-                "Sets Red, Green and Blue to 0 at every 20-point step in the current picture mode ("
-                        + currentMode + "). 20 point mode must be On.",
+    // Grid resets. 20-point white balance resets to 0, CMS to 50 (the TV's defaults). Each grid
+    // unlocks itself for the reset (20 point mode On / Colour Space Custom) and then puts the
+    // switch back to what it was, so it works from any state.
+
+    int resetValue(Grid g) { return g == wb20Grid ? 0 : 50; }
+    String unlockValue(Grid g) { return g == wb20Grid ? "On" : "Custom"; }
+    String gridName(Grid g) { return g == wb20Grid ? "20-point" : "CMS"; }
+
+    void confirmResetGrid(Grid g) {
+        String what = g == wb20Grid ? "Red, Green and Blue at every 20-point step" : "Red, Green and Blue of all 6 CMS colours";
+        confirm("Reset " + gridName(g) + "?",
+                "Sets " + what + " to " + resetValue(g) + " in the current picture mode (" + currentMode + ").",
                 "Reset", () -> {
                     ensureClient();
-                    bg(this::resetWb20Now);
+                    bg(() -> resetGridNow(g));
                 });
     }
 
-    /** Worker thread. Skips cells already at 0, so a partly reset grid only costs what's left. */
-    void resetWb20Now() {
-        Grid g = wb20Grid;
+    /** Worker thread. Skips cells already at the reset value, so a partly reset grid only costs what's left. */
+    void resetGridNow(Grid g) {
+        int target = resetValue(g);
         long t0 = System.currentTimeMillis();
         int writes = 0;
+        String switchKey = g.modeKey;
+        Object before = null;
+        boolean unlocked = false;
         try {
-            if (!g.loaded) loadGridNow(g, 0);
+            String mode = readPictureMode();
+            before = readValue(switchKey);
+            if (!unlockValue(g).equals(String.valueOf(before))) {
+                String e = writeValue(switchKey, unlockValue(g));
+                if (e != null) { setStatus("Reset " + gridName(g) + " ✗ couldn't unlock: " + e, true); return; }
+                unlocked = true;
+            }
+            if (!g.loaded || mode == null || !mode.equals(g.loadedMode) || unlocked) loadGridNow(g, 0);
             for (int i = 0; i < g.options.length; i++) {
-                boolean allZero = true;
-                for (int c = 0; c < 3; c++) if (g.vals[i][c] == null || g.vals[i][c] != 0) allZero = false;
-                if (allZero) continue;
+                boolean done = true;
+                for (int c = 0; c < 3; c++) if (g.vals[i][c] == null || g.vals[i][c] != target) done = false;
+                if (done) continue;
                 setStatus("Resetting " + g.options[i] + "…", false);
                 String err = TvClient.errorOf(tv.call(g.selector.method,
                         new JSONObject().put(g.selector.param, g.options[i])));
                 if (err != null) {
                     g.selected = null;
-                    setStatus("Reset stopped at " + g.options[i] + " ✗ " + err + " – is 20 point mode On?", true);
+                    setStatus("Reset stopped at " + g.options[i] + " ✗ " + err, true);
                     return;
                 }
                 g.selected = g.options[i];
                 markRow(g, i);
                 for (int c = 0; c < 3; c++) {
-                    if (g.vals[i][c] != null && g.vals[i][c] == 0) continue;
+                    if (g.vals[i][c] != null && g.vals[i][c] == target) continue;
                     Setting ch = g.rgb[c];
-                    JSONObject resp = tv.call(ch.method, new JSONObject().put(ch.param, 0));
+                    JSONObject resp = tv.call(ch.method, new JSONObject().put(ch.param, target));
                     writes++;
                     Integer echo = echoed(resp, ch.param);
                     if (echo == null) {
@@ -1001,9 +1019,17 @@ public class MainActivity extends Activity {
                     showCell(g, i, c);
                 }
             }
-            setStatus("20-point reset to 0 (" + writes + " writes, " + (System.currentTimeMillis() - t0) + " ms)", false);
+            setStatus(gridName(g) + " reset to " + target + " (" + writes + " writes, "
+                    + (System.currentTimeMillis() - t0) + " ms)", false);
         } catch (Exception e) {
             setStatus("Reset failed: " + e.getMessage(), true);
+        } finally {
+            if (unlocked) {
+                try {
+                    writeValue(switchKey, before);
+                    readOne(settings.get(switchKey));
+                } catch (Exception ignored) {}
+            }
         }
     }
 

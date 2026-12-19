@@ -41,6 +41,10 @@ Older versions are on the [Releases page](https://github.com/devoker666/SamsungC
    - **20-point:** all 20 white-balance steps in one grid. Turn **20 point mode** on first.
      **Reset all 20 points to 0** clears them (the 2-point section has its own reset).
    - **CMS:** all 6 colours in one grid. Set **Colour Space** to **Custom** first.
+     **Reset all colours to 50** puts every colour back to the TV's default.
+
+   The reset buttons work in any state: they briefly turn 20 point mode On or set Colour Space to
+   Custom, reset, then put the switch back.
 
 Tips:
 
